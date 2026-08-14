@@ -500,6 +500,40 @@ def test_no_auth_sentinels_authorize_local_filesystem(
         open_repo(LocalFileSystemAccess)
 
 
+def test_file_virtual_ref_percent_encoded_path(
+    tmpdir: Path,
+    any_spec_version: int | None,
+) -> None:
+    # Path.as_uri() encodes `@`; the natural prefix is the decoded path.
+    base = Path(tmpdir) / "user@example.com" / "data"
+    base.mkdir(parents=True)
+    raw = base / "raw.bin"
+    data = np.arange(8, dtype="<i8")
+    raw.write_bytes(data.tobytes())
+
+    location = raw.as_uri()
+    prefix = "file://" + str(base) + "/"
+    assert "%40" in location
+    assert "@" in prefix
+
+    cfg = RepositoryConfig.default()
+    cfg.set_virtual_chunk_container(
+        VirtualChunkContainer(prefix, local_filesystem_store(str(base)))
+    )
+    repo = Repository.create(
+        storage=local_filesystem_storage(str(Path(tmpdir) / "repo")),
+        config=cfg,
+        authorize_virtual_chunk_access={prefix: LocalFileSystemAccess},
+        spec_version=any_spec_version,
+    )
+    session = repo.writable_session("main")
+    array = zarr.create_array(
+        session.store, shape=(8,), chunks=(8,), dtype="<i8", compressors=None
+    )
+    session.store.set_virtual_ref("c/0", location, offset=0, length=64)
+    np.testing.assert_array_equal(array[:], data)
+
+
 def test_containers_credentials_passes_through_no_auth_sentinels() -> None:
     result = containers_credentials(
         {"file:///foo/": LocalFileSystemAccess, "http://example.com/": HttpAccess}

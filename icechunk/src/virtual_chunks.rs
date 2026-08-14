@@ -395,9 +395,10 @@ impl VirtualChunkResolver {
         &self,
         chunk_location: &str,
     ) -> Option<&VirtualChunkContainer> {
-        self.containers
-            .iter()
-            .find(|cont| chunk_location.starts_with(cont.url_prefix.as_str()))
+        let location = url_for_prefix_match(chunk_location);
+        self.containers.iter().find(|cont| {
+            location.starts_with(url_for_prefix_match(&cont.url_prefix).as_ref())
+        })
     }
 
     fn matching_container_by_name(&self, name: &str) -> Option<&VirtualChunkContainer> {
@@ -436,10 +437,8 @@ impl VirtualChunkResolver {
         &self,
         chunk_location: &Url,
     ) -> Result<Arc<dyn ChunkFetcher>, VirtualReferenceError> {
-        let location = chunk_location.to_string();
-        let location = urlencoding::decode(location.as_str()).capture()?;
         let cont = self
-            .matching_container_by_url(location.as_ref())
+            .matching_container_by_url(chunk_location.as_str())
             .ok_or_else(|| {
                 VirtualReferenceErrorKind::NoContainerForUrl(chunk_location.to_string())
             })
@@ -781,6 +780,16 @@ impl VirtualChunkResolver {
                 unimplemented!("support for virtual chunks in Memory")
             }
         }
+    }
+}
+
+/// Decode `file://` for prefix matching. Other schemes stay verbatim so
+/// encoded object-store key bytes (`%2F`) cannot match a different prefix.
+fn url_for_prefix_match(url: &str) -> Cow<'_, str> {
+    if url.starts_with("file://") {
+        urlencoding::decode(url).unwrap_or(Cow::Borrowed(url))
+    } else {
+        Cow::Borrowed(url)
     }
 }
 
@@ -1421,6 +1430,46 @@ mod tests {
             resolver.matching_container(&upper).is_some(),
             "an uppercase-scheme ref must match its lower-case-prefixed container"
         );
+    }
+
+    // Path.as_uri() keeps %40; callers register the decoded filesystem path.
+    #[cfg(feature = "object-store-fs")]
+    #[test]
+    fn test_file_prefix_matches_percent_encoded_location() {
+        let container = VirtualChunkContainer::new(
+            "file:///tmp/user@example.com/data/".to_string(),
+            ObjectStoreConfig::LocalFileSystem("/tmp/user@example.com/data".into()),
+        )
+        .unwrap();
+        let resolver = VirtualChunkResolver::new(
+            [container].into_iter(),
+            Default::default(),
+            Default::default(),
+        );
+        let loc = VirtualChunkLocation::from_url(
+            "file:///tmp/user%40example.com/data/chunk.nc",
+        )
+        .unwrap();
+        assert_eq!(loc.url(), "file:///tmp/user%40example.com/data/chunk.nc");
+        assert!(resolver.matching_container(&loc).is_some());
+        assert!(resolver.validate_virtual_chunk_location(&loc).is_ok());
+    }
+
+    #[test]
+    fn test_object_store_prefix_match_stays_verbatim() {
+        let container =
+            VirtualChunkContainer::new("s3://bucket/foo/".to_string(), s3_store_config())
+                .unwrap();
+        let resolver = VirtualChunkResolver::new(
+            [container].into_iter(),
+            Default::default(),
+            Default::default(),
+        );
+        let encoded = VirtualChunkLocation::from_url("s3://bucket/foo%2Fbar").unwrap();
+        assert_eq!(encoded.url(), "s3://bucket/foo%2Fbar");
+        assert!(resolver.matching_container(&encoded).is_none());
+        let parent = VirtualChunkLocation::from_url("s3://bucket/foo/bar").unwrap();
+        assert!(resolver.matching_container(&parent).is_some());
     }
 
     #[test]
